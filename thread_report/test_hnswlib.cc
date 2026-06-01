@@ -10,10 +10,7 @@
 #include <sys/time.h>
 #include <omp.h>
 #include "hnswlib/hnswlib/hnswlib.h"
-// #include "flat_scan.h"
-#include "flat_SIMD_neon.h"
-// #include "flat_SQ_neon.h"
-#include "flat_PQ.h"
+#include "flat_scan.h"
 // 可以自行添加需要的头文件
 
 using namespace hnswlib;
@@ -32,7 +29,7 @@ T *LoadData(std::string data_path, size_t& n, size_t& d)
     }
     fin.close();
 
-    std::cerr<<"load data1 "<<data_path<<"\n";
+    std::cerr<<"load data "<<data_path<<"\n";
     std::cerr<<"dimension: "<<d<<"  number:"<<n<<"  size_per_element:"<<sizeof(T)<<"\n";
 
     return data;
@@ -69,17 +66,15 @@ int main(int argc, char *argv[])
     size_t test_number = 0, base_number = 0;
     size_t test_gt_d = 0, vecdim = 0;
 
-    std::string data_path = "anndata/"; 
+    std::string data_path = "/anndata/"; 
     auto test_query = LoadData<float>(data_path + "DEEP100K.query.fbin", test_number, vecdim);
     auto test_gt = LoadData<int>(data_path + "DEEP100K.gt.query.100k.top100.bin", test_number, test_gt_d);
     auto base = LoadData<float>(data_path + "DEEP100K.base.100k.fbin", base_number, vecdim);
-    test_number = 10;
+    // 只测试前2000条查询
+    test_number = 2000;
 
-    const size_t k = 4;
+    const size_t k = 10;
 
-    // 预构建量化数据库（只做一次！）
-    // QuantizedData qdata = build_quantized_base(base, base_number, vecdim);
-    PQData pqdata = train_pq(base, base_number, vecdim, 8, 256); 
     std::vector<SearchResult> results;
     results.resize(test_number);
 
@@ -99,10 +94,8 @@ int main(int argc, char *argv[])
 
         // 该文件已有代码中你只能修改该函数的调用方式
         // 可以任意修改函数名，函数参数或者改为调用成员函数，但是不能修改函数返回值。
-        auto res = pq_search(pqdata, base, test_query + i*vecdim, k, 
-          +200);   
-        // auto res = flat_search(base, test_query + i*vecdim, base_number, vecdim, k);
-        // auto res = sq_search(qdata, base, test_query + i*vecdim, k, 200);
+        auto res = flat_search(base, test_query + i*vecdim, base_number, vecdim, k);
+
         struct timeval newVal;
         ret = gettimeofday(&newVal, NULL);
         int64_t diff = (newVal.tv_sec * Converter + newVal.tv_usec) - (val.tv_sec * Converter + val.tv_usec);

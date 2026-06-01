@@ -1,0 +1,53 @@
+# Build artifacts
+*.o
+*.out
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Local binaries
+/main
+/main_arm
+/main_x86
+/benchmark
+/benchmark_*
+/o0123_*
+/test1_n_k_sweep
+/test2_p_tradeoff
+/test3_pq_m_sweep
+/test_*_thread
+
+# Generated outputs and logs
+*.log
+*.tmp
+*.txt
+/thread_report/out/
+/thread_report/pic_thread/
+/thread_report/plot_thread/
+/pic_ivfpq/
+
+# Data files
+/anndata/
+/SIMD/data/
+*.fvecs
+*.ivecs
+*.bvecs
+*.bin
+
+# Local notes/reports; this repo version focuses on .cc/.h sources
+*.md
+*.tex
+
+# IDE and editor files
+/.vscode/
+/.idea/
+*.swp
+*.swo
+*~
+
+# Local assistant/tooling state
+/.agents/
+/.claude/
+/.codex/

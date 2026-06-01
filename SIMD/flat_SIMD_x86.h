@@ -1,6 +1,7 @@
 #pragma once
 
 #include "simd_wrapper.h"
+#include <cstdint>
 #include <cstddef>
 #include <cassert>
 #include <queue>

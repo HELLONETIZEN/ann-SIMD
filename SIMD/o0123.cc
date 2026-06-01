@@ -13,7 +13,7 @@
 #include <cmath>
 #include <queue>
 #include <immintrin.h>
-#include "flat_scan.h"
+#include "../flat_scan.h"
 #include "flat_PQ.h"
 
 // ==================== 数据加载 ====================

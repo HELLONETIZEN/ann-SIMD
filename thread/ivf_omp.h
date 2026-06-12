@@ -16,6 +16,11 @@ inline void scan_cluster_omp_helper(const IVFDataSIMD& index, const float* query
     size_t end   = index.list_offsets[c + 1];
     
     for (size_t i = start; i < end; ++i) {
+        const size_t prefetch_i = i + static_cast<size_t>(IVF_PREFETCH_AHEAD);
+        if (prefetch_i < end) {
+            ivf_prefetch_read(&index.rearranged_base[prefetch_i * index.dim]);
+            ivf_prefetch_read(&index.rearranged_ids[prefetch_i]);
+        }
         float dist = l2_distance_simd(query, &index.rearranged_base[i * index.dim], index.dim);
         if (heap.size() < k) {
             heap.push_back({dist, index.rearranged_ids[i]});
@@ -177,23 +182,8 @@ inline std::priority_queue<ScorePair> search_ivf_single_omp_cluster(
     const IVFDataSIMD& index, const float* query, 
     size_t k, size_t nprobe, int n_threads, bool use_dynamic) 
 {
-    // 1. 主线程快速完成粗排 (Coarse Search)
-    // 删除了 cmp_max，直接使用原生最大堆
-    std::priority_queue<ScorePair> coarse_heap;
-    for (size_t c = 0; c < index.nlist; ++c) {
-        float dist = l2_distance_simd(query, &index.centroids[c * index.dim], index.dim);
-        if (coarse_heap.size() < nprobe) coarse_heap.push({dist, static_cast<uint32_t>(c)});
-        else if (dist < coarse_heap.top().first) {
-            coarse_heap.pop(); coarse_heap.push({dist, static_cast<uint32_t>(c)});
-        }
-    }
-
-    std::vector<uint32_t> selected_clusters;
-    selected_clusters.reserve(nprobe);
-    while (!coarse_heap.empty()) {
-        selected_clusters.push_back(coarse_heap.top().second);
-        coarse_heap.pop();
-    }
+    std::vector<uint32_t> selected_clusters =
+        select_ivf_clusters_simd(index, query, nprobe, true);
 
     if (n_threads <= 1) {
         return search_ivf_simd(index, query, k, nprobe);
@@ -215,12 +205,12 @@ inline std::priority_queue<ScorePair> search_ivf_single_omp_cluster(
         // 使用 nowait 避免线程在 for 循环结束时进行无意义的同步等待
         if (use_dynamic) {
             #pragma omp for schedule(dynamic, 1) nowait
-            for (size_t idx = 0; idx < nprobe; ++idx) {
+            for (size_t idx = 0; idx < selected_clusters.size(); ++idx) {
                 scan_cluster_omp_helper(index, query, selected_clusters[idx], k, local_heap);
             }
         } else {
             #pragma omp for schedule(static) nowait
-            for (size_t idx = 0; idx < nprobe; ++idx) {
+            for (size_t idx = 0; idx < selected_clusters.size(); ++idx) {
                 scan_cluster_omp_helper(index, query, selected_clusters[idx], k, local_heap);
             }
         }

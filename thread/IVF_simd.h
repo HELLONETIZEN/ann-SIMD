@@ -5,13 +5,46 @@
 #include <limits>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <random>
+#include <utility>
 
 // 引入我们的 SIMD 接口库
 #include "simd_wrapper.h"
 
 using ScorePair = std::pair<float, uint32_t>;
+
+#ifndef IVF_SEARCH_STATS_DEFINED
+#define IVF_SEARCH_STATS_DEFINED
+struct IvfSearchStats {
+    unsigned long long queries;
+    unsigned long long coarse_distances;
+    unsigned long long fine_distances;
+    unsigned long long candidates;
+
+    IvfSearchStats()
+        : queries(0), coarse_distances(0), fine_distances(0), candidates(0) {}
+
+    void clear() {
+        queries = 0;
+        coarse_distances = 0;
+        fine_distances = 0;
+        candidates = 0;
+    }
+
+    void add(const IvfSearchStats& other) {
+        queries += other.queries;
+        coarse_distances += other.coarse_distances;
+        fine_distances += other.fine_distances;
+        candidates += other.candidates;
+    }
+};
+#endif
+
+#ifndef IVF_PREFETCH_AHEAD
+#define IVF_PREFETCH_AHEAD 8
+#endif
 
 // ==============================================================================
 // 0. 核心算子：基于 simd_wrapper 的极速 L2 距离计算
@@ -54,6 +87,52 @@ struct IVFDataSIMD {
     // 物理连续存储的原始 ID！大小为 n
     std::vector<uint32_t> rearranged_ids;  
 };
+
+inline void ivf_prefetch_read(const void* ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 1);
+#else
+    (void)ptr;
+#endif
+}
+
+inline void sort_ivf_clusters_by_memory_order(
+    const IVFDataSIMD& index, std::vector<uint32_t>& clusters) {
+    std::sort(clusters.begin(), clusters.end(),
+              [&index](uint32_t a, uint32_t b) {
+                  return index.list_offsets[a] < index.list_offsets[b];
+              });
+}
+
+inline std::vector<uint32_t> select_ivf_clusters_simd(
+    const IVFDataSIMD& index, const float* query, size_t nprobe,
+    bool sort_by_memory_order = true, IvfSearchStats* stats = nullptr) {
+    std::priority_queue<ScorePair> coarse_heap;
+
+    if (stats != nullptr) {
+        stats->coarse_distances +=
+            static_cast<unsigned long long>(index.nlist);
+    }
+    for (size_t c = 0; c < index.nlist; ++c) {
+        float dist = l2_distance_simd(query, &index.centroids[c * index.dim], index.dim);
+
+        if (coarse_heap.size() < nprobe) {
+            coarse_heap.push({dist, static_cast<uint32_t>(c)});
+        } else if (dist < coarse_heap.top().first) {
+            coarse_heap.pop();
+            coarse_heap.push({dist, static_cast<uint32_t>(c)});
+        }
+    }
+
+    std::vector<uint32_t> selected_clusters;
+    selected_clusters.reserve(std::min(nprobe, index.nlist));
+    while (!coarse_heap.empty()) {
+        selected_clusters.push_back(coarse_heap.top().second);
+        coarse_heap.pop();
+    }
+    if (sort_by_memory_order) sort_ivf_clusters_by_memory_order(index, selected_clusters);
+    return selected_clusters;
+}
 
 // ==============================================================================
 // 2. 步骤一：IVF 索引构建 (KMeans + 内存重排)
@@ -141,29 +220,12 @@ inline IVFDataSIMD build_ivf_simd(const float* base, size_t n, size_t dim, size_
 // 3. 步骤二：IVF 在线查询 (SIMD 极速版 + Cache Friendly)
 // ==============================================================================
 inline std::priority_queue<ScorePair> search_ivf_simd(
-    const IVFDataSIMD& index, const float* query, size_t k, size_t nprobe) 
+    const IVFDataSIMD& index, const float* query, size_t k, size_t nprobe,
+    IvfSearchStats* stats = nullptr) 
 {
-    // --- 阶段 A：粗排 (Coarse Search) 找最近的 nprobe 个簇 ---
-    // 删除了 cmp_max，直接使用原生默认堆
-    std::priority_queue<ScorePair> coarse_heap;
-
-    for (size_t c = 0; c < index.nlist; ++c) {
-        float dist = l2_distance_simd(query, &index.centroids[c * index.dim], index.dim);
-        
-        if (coarse_heap.size() < nprobe) {
-            coarse_heap.push({dist, static_cast<uint32_t>(c)});
-        } else if (dist < coarse_heap.top().first) {
-            coarse_heap.pop();
-            coarse_heap.push({dist, static_cast<uint32_t>(c)});
-        }
-    }
-
-    std::vector<uint32_t> selected_clusters;
-    selected_clusters.reserve(nprobe);
-    while (!coarse_heap.empty()) {
-        selected_clusters.push_back(coarse_heap.top().second);
-        coarse_heap.pop();
-    }
+    if (stats != nullptr) ++stats->queries;
+    std::vector<uint32_t> selected_clusters =
+        select_ivf_clusters_simd(index, query, nprobe, true, stats);
 
     // --- 阶段 B：精排 (Fine Search) 纯连续内存读取 ---
     // 同样直接使用原生默认堆
@@ -172,9 +234,20 @@ inline std::priority_queue<ScorePair> search_ivf_simd(
     for (uint32_t c : selected_clusters) {
         size_t start = index.list_offsets[c];
         size_t end   = index.list_offsets[c + 1];
+        if (stats != nullptr) {
+            const unsigned long long cluster_size =
+                static_cast<unsigned long long>(end - start);
+            stats->fine_distances += cluster_size;
+            stats->candidates += cluster_size;
+        }
         
         // 【此时的循环是极度线性的，硬件预取器可以完美起飞】
         for (size_t i = start; i < end; ++i) {
+            const size_t prefetch_i = i + static_cast<size_t>(IVF_PREFETCH_AHEAD);
+            if (prefetch_i < end) {
+                ivf_prefetch_read(&index.rearranged_base[prefetch_i * index.dim]);
+                ivf_prefetch_read(&index.rearranged_ids[prefetch_i]);
+            }
             // 直接从重排后的紧凑数组取向量
             float dist = l2_distance_simd(query, &index.rearranged_base[i * index.dim], index.dim);
             
